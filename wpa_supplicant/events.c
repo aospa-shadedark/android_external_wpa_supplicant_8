@@ -60,6 +60,18 @@
 
 #define MAX_OWE_TRANSITION_BSS_SELECT_COUNT 5
 
+/*
+ * SMD BSS transition (IEEE P802.11bn) ST preparation/execution frames are
+ * UHR Link Reconfiguration Request/Response Action frames. Fixed fields
+ * before the first element:
+ * ST preparation/execution request: Category(1) + Protected UHR Action(1) +
+ *	Dialog Token(1) + Message Type(1) = 4 octets.
+ * ST preparation/execution response: Category(1) + Protected UHR Action(1) +
+ *	Dialog Token(1) + Message Type(1) + Status Code(2) = 6 octets.
+ */
+#define SMD_ST_REQ_FRAME_HDR_LEN 4
+#define SMD_ST_RESP_FRAME_HDR_LEN 6
+
 
 #ifndef CONFIG_NO_SCAN_PROCESSING
 static int wpas_select_network_from_last_scan(struct wpa_supplicant *wpa_s,
@@ -3687,7 +3699,7 @@ static int wpa_supplicant_use_own_rsne_params(struct wpa_supplicant *wpa_s,
 
 
 static void wpas_parse_connection_info_link(struct wpa_supplicant *wpa_s,
-					    int i,
+					    int i, bool smd_st_frames,
 					    struct ieee802_11_elems *req_elems,
 					    struct ieee802_11_elems *resp_elems,
 					    struct wpabuf *req_mlbuf,
@@ -3697,9 +3709,23 @@ static void wpas_parse_connection_info_link(struct wpa_supplicant *wpa_s,
 	struct ieee802_11_elems resp_persta_elems = *resp_elems;
 	struct supported_chan_width sta_cw;
 	enum chan_width ap_cw;
+	ParseRes req_res;
 
-	if (ieee802_11_parse_link_assoc_req(&req_persta_elems, req_mlbuf, i,
-					    true) == ParseFailed ||
+	/*
+	 * For an SMD BSS transition, the ST preparation request carries a
+	 * Reconfiguration Multi-Link element with an Add Link Per-STA
+	 * Profile subelement per requested link (see IEEE P802.11bn,
+	 * 37.16.6.2), instead of the Basic Multi-Link element used in a
+	 * (Re)Association Request frame.
+	 */
+	if (smd_st_frames)
+		req_res = ieee802_11_parse_reconf_add_link(&req_persta_elems,
+							   req_mlbuf, i, true);
+	else
+		req_res = ieee802_11_parse_link_assoc_req(&req_persta_elems,
+							  req_mlbuf, i, true);
+
+	if (req_res == ParseFailed ||
 	    ieee802_11_parse_link_assoc_resp(&resp_persta_elems, resp_mlbuf, i,
 					     true) == ParseFailed) {
 		wpa_s->links[i].max_nss_rx = wpa_s->connection_max_nss_rx;
@@ -3742,15 +3768,54 @@ static void wpas_parse_connection_info_link(struct wpa_supplicant *wpa_s,
 static void wpas_parse_connection_info(struct wpa_supplicant *wpa_s,
 				       unsigned int freq,
 				       const u8 *req_ies, size_t req_ies_len,
-				       const u8 *resp_ies, size_t resp_ies_len)
+				       const u8 *resp_ies, size_t resp_ies_len,
+				       bool smd_st_frames)
 {
 	struct ieee802_11_elems req_elems, resp_elems;
+	struct ieee802_11_elems req_link_elems, resp_link_elems;
 	int max_nss_rx_req, max_nss_rx_resp, max_nss_tx_req, max_nss_tx_resp;
 	struct supported_chan_width sta_supported_chan_width;
 	enum chan_width ap_operation_chan_width;
 	struct wpabuf *req_mlbuf, *resp_mlbuf;
+	struct ieee802_11_elems *req_cap_elems, *resp_cap_elems;
+	bool have_link_elems = false;
 
 	wpa_s->connection_set = 0;
+
+	/*
+	 * An SMD BSS transition is an IEEE P802.11bn (UHR) feature, so the
+	 * connection is always known to be established and UHR capable when
+	 * roaming via ST preparation/execution frames, regardless of
+	 * whether the more detailed per-link capability parsing below
+	 * succeeds.
+	 */
+	if (smd_st_frames) {
+		wpa_s->connection_set = 1;
+		wpa_s->connection_uhr = 1;
+	}
+
+	if (smd_st_frames) {
+		/*
+		 * For an SMD BSS transition, connection capabilities are
+		 * determined from the ST preparation request/response frames
+		 * (Action frame body) instead of the (Re)Association
+		 * Request/Response elements. Skip the fixed Action frame
+		 * fields before the elements:
+		 * ST preparation request: Category(1) + Protected UHR
+		 * Action(1) + Dialog Token(1) + Message Type(1) = 4 octets.
+		 * ST preparation response: Category(1) + Protected UHR
+		 * Action(1) + Dialog Token(1) + Message Type(1) +
+		 * Status Code(2) = 6 octets.
+		 */
+		if (!req_ies || req_ies_len < SMD_ST_REQ_FRAME_HDR_LEN ||
+		    !resp_ies || resp_ies_len < SMD_ST_RESP_FRAME_HDR_LEN)
+			return;
+
+		req_ies += SMD_ST_REQ_FRAME_HDR_LEN;
+		req_ies_len -= SMD_ST_REQ_FRAME_HDR_LEN;
+		resp_ies += SMD_ST_RESP_FRAME_HDR_LEN;
+		resp_ies_len -= SMD_ST_RESP_FRAME_HDR_LEN;
+	}
 
 	if (!req_ies || !resp_ies ||
 	    ieee802_11_parse_elems(req_ies, req_ies_len, &req_elems, 0) ==
@@ -3759,25 +3824,98 @@ static void wpas_parse_connection_info(struct wpa_supplicant *wpa_s,
 	    ParseFailed)
 		return;
 
+	if (smd_st_frames) {
+		/*
+		 * Unlike a (Re)Association Request/Response frame, the ST
+		 * preparation request/response frames do not carry top-level
+		 * HT/VHT/HE/EHT/UHR Capabilities elements. Instead:
+		 * - The ST preparation request carries a Reconfiguration
+		 *   Multi-Link element (req_elems.reconf_mle) with one Add
+		 *   Link Per-STA Profile subelement per requested link,
+		 *   each of which carries the complete profile (including
+		 *   capabilities elements) for that link, as would be
+		 *   included in a Reassociation Request frame.
+		 * - The ST preparation response carries a Basic Multi-Link
+		 *   element (resp_elems.basic_mle) with one Per-STA Profile
+		 *   subelement per accepted link, each carrying the complete
+		 *   profile as would be included in a (Re)Association
+		 *   Response frame.
+		 * Since an SMD BSS transition always roams to a target AP
+		 * MLD (see QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_MLO_LINKS), the
+		 * per-link capabilities elements for the (to be) primary
+		 * active link (wpa_s->mlo_assoc_link_id) are used to
+		 * determine the more detailed connection_* capability
+		 * fields below, mirroring how a single-link (Re)Association
+		 * Request/Response element pair would be used otherwise.
+		 */
+		req_mlbuf = ieee802_11_defrag(req_elems.reconf_mle,
+					      req_elems.reconf_mle_len, true);
+		resp_mlbuf = ieee802_11_defrag(resp_elems.basic_mle,
+					       resp_elems.basic_mle_len, true);
+		if (req_mlbuf && resp_mlbuf &&
+		    ieee802_11_parse_reconf_add_link(
+			    &req_link_elems, req_mlbuf,
+			    wpa_s->mlo_assoc_link_id, true) != ParseFailed &&
+		    ieee802_11_parse_link_assoc_resp(
+			    &resp_link_elems, resp_mlbuf,
+			    wpa_s->mlo_assoc_link_id, true) != ParseFailed)
+			have_link_elems = true;
+		wpabuf_free(req_mlbuf);
+		wpabuf_free(resp_mlbuf);
+
+		if (!have_link_elems) {
+			/*
+			 * Detailed per-link capability parsing was not
+			 * possible (e.g., the primary active link's Add Link
+			 * Per-STA Profile subelement could not be located).
+			 * connection_set and connection_uhr have already
+			 * been set above; leave the more detailed HT/VHT/
+			 * HE/EHT/bandwidth/NSS fields at conservative
+			 * defaults.
+			 */
+			wpa_s->connection_ht = 1;
+			wpa_s->connection_vht = (!freq || wpas_freq_to_band(freq) != BAND_2_4_GHZ);
+			wpa_s->connection_he = 1;
+			wpa_s->connection_eht = 1;
+			wpa_s->connection_channel_bandwidth = CHAN_WIDTH_20;
+			wpa_s->connection_max_nss_rx = 1;
+			wpa_s->connection_max_nss_tx = 1;
+			return;
+		}
+
+		req_cap_elems = &req_link_elems;
+		resp_cap_elems = &resp_link_elems;
+	} else {
+		req_cap_elems = &req_elems;
+		resp_cap_elems = &resp_elems;
+	}
+
 	wpa_s->connection_set = 1;
-	wpa_s->connection_11b_only = supp_rates_11b_only(&req_elems) ||
-				supp_rates_11b_only(&resp_elems);
-	wpa_s->connection_ht = req_elems.ht_capabilities &&
-		resp_elems.ht_capabilities;
+	wpa_s->connection_11b_only = supp_rates_11b_only(req_cap_elems) ||
+				supp_rates_11b_only(resp_cap_elems);
+	wpa_s->connection_ht = req_cap_elems->ht_capabilities &&
+		resp_cap_elems->ht_capabilities;
 
 	/* Do not include subset of VHT on 2.4 GHz vendor extension in
 	 * consideration for reporting VHT association. */
-	wpa_s->connection_vht = req_elems.vht_capabilities &&
-		resp_elems.vht_capabilities &&
+	wpa_s->connection_vht = req_cap_elems->vht_capabilities &&
+		resp_cap_elems->vht_capabilities &&
 		(!freq || wpas_freq_to_band(freq) != BAND_2_4_GHZ);
-	wpa_s->connection_he = req_elems.he_capabilities &&
-		resp_elems.he_capabilities;
-	wpa_s->connection_eht = req_elems.eht_capabilities &&
-		resp_elems.eht_capabilities;
-	if (req_elems.rrm_enabled)
+	wpa_s->connection_he = req_cap_elems->he_capabilities &&
+		resp_cap_elems->he_capabilities;
+	wpa_s->connection_eht = req_cap_elems->eht_capabilities &&
+		resp_cap_elems->eht_capabilities;
+	if (req_cap_elems->rrm_enabled)
 		wpa_s->rrm.rrm_used = 1;
-	wpa_s->connection_uhr = req_elems.uhr_capabilities &&
-		resp_elems.uhr_capabilities;
+
+	/*
+	 * connection_uhr was already set above for an SMD BSS transition
+	 * regardless of whether UHR Capabilities elements happen to be
+	 * present in the parsed per-link profiles.
+	 */
+	if (!smd_st_frames)
+		wpa_s->connection_uhr = req_cap_elems->uhr_capabilities &&
+			resp_cap_elems->uhr_capabilities;
 
 #ifdef CONFIG_PMKSA_PRIVACY
 	if (wpa_s->assoc_resp_encrypted && resp_elems.nonce) {
@@ -3796,9 +3934,9 @@ static void wpas_parse_connection_info(struct wpa_supplicant *wpa_s,
 	}
 #endif /* CONFIG_PMKSA_PRIVACY */
 
-	sta_supported_chan_width = get_supported_channel_width(&req_elems,
+	sta_supported_chan_width = get_supported_channel_width(req_cap_elems,
 							       freq);
-	ap_operation_chan_width = get_operation_channel_width(&resp_elems);
+	ap_operation_chan_width = get_operation_channel_width(resp_cap_elems);
 	if (wpa_s->connection_vht || wpa_s->connection_he ||
 		wpa_s->connection_eht) {
 		wpa_s->connection_channel_bandwidth =
@@ -3810,24 +3948,25 @@ static void wpas_parse_connection_info(struct wpa_supplicant *wpa_s,
 	} else {
 		wpa_s->connection_channel_bandwidth = CHAN_WIDTH_20;
 	}
-	if (req_elems.rrm_enabled)
-		wpa_s->rrm.rrm_used = 1;
 	wpa_s->ap_t2lm_negotiation_support =
 				is_ap_t2lm_negotiation_supported(resp_elems.basic_mle,
 				resp_elems.basic_mle_len);
 	max_nss_rx_req = get_max_nss_capability(
-		&req_elems, 1, wpa_s->connection_channel_bandwidth);
+		req_cap_elems, 1, wpa_s->connection_channel_bandwidth);
 	max_nss_rx_resp = get_max_nss_capability(
-		&resp_elems, 1, wpa_s->connection_channel_bandwidth);
+		resp_cap_elems, 1, wpa_s->connection_channel_bandwidth);
 	max_nss_tx_req = get_max_nss_capability(
-		&req_elems, 0, wpa_s->connection_channel_bandwidth);
+		req_cap_elems, 0, wpa_s->connection_channel_bandwidth);
 	max_nss_tx_resp = get_max_nss_capability(
-		&resp_elems, 0, wpa_s->connection_channel_bandwidth);
+		resp_cap_elems, 0, wpa_s->connection_channel_bandwidth);
 
 	wpa_s->connection_max_nss_rx = MIN(max_nss_tx_resp, max_nss_rx_req);
 	wpa_s->connection_max_nss_tx = MIN(max_nss_rx_resp, max_nss_tx_req);
 
-	req_mlbuf = ieee802_11_defrag(req_elems.basic_mle,
+	req_mlbuf = ieee802_11_defrag(smd_st_frames ? req_elems.reconf_mle :
+				      req_elems.basic_mle,
+				      smd_st_frames ?
+				      req_elems.reconf_mle_len :
 				      req_elems.basic_mle_len, true);
 	resp_mlbuf = ieee802_11_defrag(resp_elems.basic_mle,
 				       resp_elems.basic_mle_len, true);
@@ -3848,8 +3987,8 @@ static void wpas_parse_connection_info(struct wpa_supplicant *wpa_s,
 			resp_copy = wpabuf_dup(resp_mlbuf);
 			if (req_copy && resp_copy)
 				wpas_parse_connection_info_link(
-					wpa_s, i, &req_elems, &resp_elems,
-					req_copy, resp_copy);
+					wpa_s, i, smd_st_frames, &req_elems,
+					&resp_elems, req_copy, resp_copy);
 			wpabuf_free(req_copy);
 			wpabuf_free(resp_copy);
 		}
@@ -3934,6 +4073,19 @@ static int wpas_rx_enc_assoc_resp(struct wpa_supplicant *wpa_s, const u8 *aa,
 			       entry->ptk.kck, entry->ptk.kck_len,
 			       entry->ptk.kek, entry->ptk.kek_len);
 
+	/*
+	 * Update last_kck so that the next EPPKE re-authentication can include
+	 * a valid Known STA Identification element (IEEE P802.11bi §11.13).
+	 * This is done here (on successful association) so that last_kck always
+	 * reflects the KCK of the most recently completed security association.
+	 */
+	wpa_sm_set_last_kck(wpa_s->wpa,
+			    entry->ptk.kck, entry->ptk.kck_len,
+			    entry->akmp, entry->ptk.kck_len,
+			    aa,
+			    entry->auth_alg == WLAN_AUTH_802_1X ?
+			    RSN_HASH_NOT_SPECIFIED : entry->ptk.hash_alg);
+
 #ifdef CONFIG_TESTING_OPTIONS
 	wpa_sm_set_ptk_tk(wpa_s->wpa, entry->ptk.tk, entry->ptk.tk_len);
 #endif /* CONFIG_TESTING_OPTIONS */
@@ -3959,6 +4111,7 @@ static int wpa_supplicant_event_associnfo(struct wpa_supplicant *wpa_s,
 	const u8 *p, *ie;
 	u8 bssid[ETH_ALEN];
 	bool bssid_known;
+	bool smd_transition = data->assoc_info.smd.transition;
 #if defined(CONFIG_DRIVER_NL80211_BRCM) || defined(CONFIG_DRIVER_NL80211_SYNA)
 	struct wpa_ie_data wpa_ie;
 #endif /* CONFIG_DRIVER_NL80211_BRCM || CONFIG_DRIVER_NL80211_SYNA */
@@ -3993,6 +4146,23 @@ static int wpa_supplicant_event_associnfo(struct wpa_supplicant *wpa_s,
 #endif /* CONFIG_SME */
 #endif /* CONFIG_SAE */
 	bssid_known = wpa_drv_get_bssid(wpa_s, bssid) == 0;
+
+	if (smd_transition) {
+		/*
+		 * SMD BSS transition: there are no (Re)Association
+		 * Request/Response frames, so all of the req_ies/resp_ies
+		 * dependent legacy processing below (which is specific to
+		 * (Re)Association Request/Response elements) does not apply.
+		 * Connection capabilities are derived below from the ST
+		 * preparation request/response frames instead, and MSCS/SCS
+		 * updates are handled based on the ST preparation response
+		 * frame.
+		 */
+		wpa_dbg(wpa_s, MSG_DEBUG,
+			"SMD BSS transition: Skip (Re)Assoc Req/Resp IE processing");
+		goto smd_connection_info;
+	}
+
 	if (data->assoc_info.req_ies)
 		wpa_hexdump(MSG_DEBUG, "req_ies", data->assoc_info.req_ies,
 			    data->assoc_info.req_ies_len);
@@ -4025,11 +4195,50 @@ static int wpa_supplicant_event_associnfo(struct wpa_supplicant *wpa_s,
 		wpa_dbg(wpa_s, MSG_DEBUG, "freq=%u MHz",
 			data->assoc_info.freq);
 
-	wpas_parse_connection_info(wpa_s, data->assoc_info.freq,
-				   data->assoc_info.req_ies,
-				   data->assoc_info.req_ies_len,
-				   data->assoc_info.resp_ies,
-				   data->assoc_info.resp_ies_len);
+smd_connection_info:
+	if (smd_transition)
+		wpas_parse_connection_info(wpa_s, data->assoc_info.freq,
+					   data->assoc_info.smd.st_prep_req,
+					   data->assoc_info.smd.st_prep_req_len,
+					   data->assoc_info.smd.st_prep_resp,
+					   data->assoc_info.smd.st_prep_resp_len,
+					   true);
+	else
+		wpas_parse_connection_info(wpa_s, data->assoc_info.freq,
+					   data->assoc_info.req_ies,
+					   data->assoc_info.req_ies_len,
+					   data->assoc_info.resp_ies,
+					   data->assoc_info.resp_ies_len,
+					   false);
+
+	if (smd_transition) {
+		/*
+		 * Handle MSCS/SCS updates indicated by the AP in the ST
+		 * preparation response frame. Do not clear/modify the SMD
+		 * address in the core supplicant since the SMD ID remains the
+		 * same for an SMD transition (no SMD IE processing here).
+		 */
+#ifndef CONFIG_NO_ROBUST_AV
+		if (bssid_known &&
+		    data->assoc_info.smd.st_prep_resp &&
+		    data->assoc_info.smd.st_prep_resp_len >
+		    SMD_ST_RESP_FRAME_HDR_LEN) {
+			const u8 *st_resp_ies =
+				data->assoc_info.smd.st_prep_resp +
+				SMD_ST_RESP_FRAME_HDR_LEN;
+			size_t st_resp_ies_len =
+				data->assoc_info.smd.st_prep_resp_len -
+				SMD_ST_RESP_FRAME_HDR_LEN;
+
+			wpas_handle_assoc_resp_mscs(wpa_s, bssid, st_resp_ies,
+						    st_resp_ies_len);
+			wpas_handle_assoc_resp_qos_mgmt(wpa_s, st_resp_ies,
+							st_resp_ies_len);
+		}
+#endif /* CONFIG_NO_ROBUST_AV */
+
+		return 0;
+	}
 
 	p = data->assoc_info.req_ies;
 	l = data->assoc_info.req_ies_len;
@@ -4163,19 +4372,6 @@ static int wpa_supplicant_event_associnfo(struct wpa_supplicant *wpa_s,
 	    !(wpa_s->drv_flags & WPA_DRIVER_FLAGS_SME))
 		wpa_sm_set_reset_fils_completed(wpa_s->wpa, 1);
 #endif /* CONFIG_FILS */
-
-#ifdef CONFIG_ENC_ASSOC
-	if (wpa_s->assoc_resp_encrypted &&
-	    (wpa_s->drv_flags2 &
-	     WPA_DRIVER_FLAGS2_ASSOCIATION_FRAME_ENCRYPTION) &&
-	    wpas_rx_enc_assoc_resp(wpa_s, wpa_s->valid_links ?
-				   wpa_s->ap_mld_addr : bssid,
-				   data->assoc_info.resp_ies,
-				   data->assoc_info.resp_ies_len) < 0) {
-		wpa_supplicant_deauthenticate(wpa_s, WLAN_REASON_UNSPECIFIED);
-		return -1;
-	}
-#endif /* CONFIG_ENC_ASSOC */
 
 #ifdef CONFIG_OWE
 	if (wpa_s->key_mgmt == WPA_KEY_MGMT_OWE &&
@@ -4463,6 +4659,60 @@ no_pfs:
 					data->assoc_info.resp_ies_len);
 #endif /* CONFIG_NO_ROBUST_AV */
 
+	/* Set SMD address for PTK derivation based on the SMD Information
+	 * element advertised in the AP's Beacon/Probe Response. The SMD
+	 * Information element is not required to be present in the
+	 * (Re)Association Request/Response frames for the non-11bi
+	 * (unencrypted association) case, so it must be looked up from the
+	 * BSS entry (Beacon/Probe Response) instead of the assoc IEs.
+	 * SMD-level association is confirmed by checking this STA's own
+	 * RSNXE SMD bit (bit 37) as actually transmitted in the
+	 * (Re)Association Request frame (802.11bn D2.0, 37.34). */
+	if (wpas_smd_sta_supported(wpa_s) && bssid_known &&
+	    data->assoc_info.req_ies) {
+		struct wpa_bss *smd_bss =
+			wpa_bss_get_bssid_latest(wpa_s, bssid);
+		const u8 *smd_ie = smd_bss ?
+			wpa_bss_get_ie_ext(smd_bss, WLAN_EID_EXT_SMD_INFO) :
+			NULL;
+		const u8 *own_rsnxe = get_ie(data->assoc_info.req_ies,
+					     data->assoc_info.req_ies_len,
+					     WLAN_EID_RSNX);
+		if (smd_ie && smd_ie[1] >= 1 + ETH_ALEN &&
+		    ieee802_11_rsnx_capab(own_rsnxe, WLAN_RSNX_CAPAB_SMD)) {
+			const u8 *smd_id = smd_ie + 3; /* SMD Identifier */
+			bool per_ap_ptk = false;
+			if (smd_ie[1] >= 1 + ETH_ALEN + 1) {
+				u8 smd_capa = smd_ie[3 + ETH_ALEN];
+				per_ap_ptk = !!(smd_capa &
+						WLAN_SMD_CAPA_PTK_MODE);
+			}
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"SMD: Confirmed SMD-level association with SMD ID "
+				MACSTR
+				" (own RSNXE SMD bit set in assoc req, SMD IE from Beacon/ProbeResp)",
+				MAC2STR(smd_id));
+			wpa_sm_set_smd_addr(wpa_s->wpa, smd_id, per_ap_ptk);
+#ifdef CONFIG_SME
+			wpabuf_free(wpa_s->sme.smd_ie);
+			wpa_s->sme.smd_ie = wpabuf_alloc_copy(
+				smd_ie, 2 + smd_ie[1]);
+#endif /* CONFIG_SME */
+		} else {
+			wpa_sm_set_smd_addr(wpa_s->wpa, NULL, false);
+#ifdef CONFIG_SME
+			wpabuf_free(wpa_s->sme.smd_ie);
+			wpa_s->sme.smd_ie = NULL;
+#endif /* CONFIG_SME */
+		}
+	} else {
+		wpa_sm_set_smd_addr(wpa_s->wpa, NULL, false);
+#ifdef CONFIG_SME
+		wpabuf_free(wpa_s->sme.smd_ie);
+		wpa_s->sme.smd_ie = NULL;
+#endif /* CONFIG_SME */
+	}
+
 	return 0;
 }
 
@@ -4471,7 +4721,7 @@ static int wpa_supplicant_assoc_update_ie(struct wpa_supplicant *wpa_s)
 {
 	const u8 *bss_wpa = NULL, *bss_rsn = NULL, *bss_rsnx = NULL;
 	const u8 *rsnoe, *rsno2e, *rsnxoe;
-	const u8 *sec_prof;
+	const u8 *sec_prof, *smd_ie;
 
 	if (!wpa_s->current_bss || !wpa_s->current_ssid)
 		return -1;
@@ -4491,6 +4741,7 @@ static int wpa_supplicant_assoc_update_ie(struct wpa_supplicant *wpa_s)
 				       RSNXE_OVERRIDE_IE_VENDOR_TYPE);
 	sec_prof = wpa_bss_get_ie_ext(wpa_s->current_bss,
 				      WLAN_EID_EXT_SECURITY_PROFILE);
+	smd_ie = wpa_bss_get_ie_ext(wpa_s->current_bss, WLAN_EID_EXT_SMD_INFO);
 
 	if (wpa_sm_set_ap_wpa_ie(wpa_s->wpa, bss_wpa,
 				 bss_wpa ? 2 + bss_wpa[1] : 0) ||
@@ -4505,7 +4756,9 @@ static int wpa_supplicant_assoc_update_ie(struct wpa_supplicant *wpa_s)
 	    wpa_sm_set_ap_rsnxe_override(wpa_s->wpa, rsnxoe,
 					 rsnxoe ? 2 + rsnxoe[1] : 0) ||
 	    wpa_sm_set_ap_security_profile(wpa_s->wpa, sec_prof,
-					   sec_prof ? 2 + sec_prof[1] : 0))
+					   sec_prof ? 2 + sec_prof[1] : 0) ||
+	    wpa_sm_set_ap_smd_info_ie(wpa_s->wpa, smd_ie,
+				     smd_ie ? 2 + smd_ie[1] : 0))
 		return -1;
 
 	return 0;
@@ -5047,8 +5300,6 @@ static int wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 	if (!ft_completed)
 		ft_completed = wpa_fils_is_completed(wpa_s->wpa);
 
-	if (!ft_completed)
-		ft_completed = wpa_eppke_is_completed(wpa_s->wpa);
 #if defined(CONFIG_DRIVER_NL80211_BRCM) || defined(CONFIG_DRIVER_NL80211_SYNA)
 	if (!(wpa_s->drv_flags & WPA_DRIVER_FLAGS_4WAY_HANDSHAKE_PSK)) {
 		/*
@@ -5066,9 +5317,6 @@ static int wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 		}
 	}
 #endif
-
-	if (!ft_completed)
-		ft_completed = wpa_eap_over_auth_frame_is_completed(wpa_s->wpa);
 
 	wpa_supplicant_set_state(wpa_s, WPA_ASSOCIATED);
 	if (!ether_addr_equal(bssid, wpa_s->bssid)) {
@@ -5090,7 +5338,11 @@ static int wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 		os_memset(wpa_s->pending_bssid, 0, ETH_ALEN);
 		wpas_notify_bssid_changed(wpa_s);
 
-		if (wpa_supplicant_dynamic_keys(wpa_s) && !ft_completed) {
+		if (wpa_supplicant_dynamic_keys(wpa_s) &&
+#ifdef CONFIG_ENC_ASSOC
+		    !wpa_s->assoc_resp_encrypted &&
+#endif /* CONFIG_ENC_ASSOC */
+		    !ft_completed) {
 			wpa_clear_keys(wpa_s, bssid);
 		}
 		if (wpa_supplicant_select_config(wpa_s, data) < 0) {
@@ -5112,6 +5364,25 @@ static int wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 			wpa_msg(wpa_s, MSG_WARNING,
 				"WPA/RSN IEs not updated");
 	}
+
+#ifdef CONFIG_ENC_ASSOC
+	if (data && wpa_s->assoc_resp_encrypted &&
+	    (wpa_s->drv_flags2 &
+	     WPA_DRIVER_FLAGS2_ASSOCIATION_FRAME_ENCRYPTION) &&
+	    wpas_rx_enc_assoc_resp(wpa_s, wpa_s->valid_links ?
+				   wpa_s->ap_mld_addr : bssid,
+				   data->assoc_info.resp_ies,
+				   data->assoc_info.resp_ies_len) < 0) {
+		wpa_supplicant_deauthenticate(wpa_s, WLAN_REASON_UNSPECIFIED);
+		return -1;
+	}
+#endif /* CONFIG_ENC_ASSOC */
+
+	if (!ft_completed)
+		ft_completed = wpa_eppke_is_completed(wpa_s->wpa);
+
+	if (!ft_completed)
+		ft_completed = wpa_eap_over_auth_frame_is_completed(wpa_s->wpa);
 
 	wpas_fst_update_mb_assoc(wpa_s, data);
 
@@ -5149,14 +5420,19 @@ static int wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 		const u8 *addr = wpa_s->valid_links ?
 			wpa_s->ap_mld_addr : wpa_s->bssid;
 		struct rsn_pmksa_cache_entry *e;
+		u8 pmkid[PMKID_LEN];
 
 		e = pmksa_cache_get(t, addr, NULL, NULL, 0, wpa_s->key_mgmt);
 		if (e && (e->auth_alg == WLAN_AUTH_EPPKE ||
 			  e->auth_alg == WLAN_AUTH_802_1X)) {
-			rsn_pmkid_privacy(wpa_s->pmkid_anonce,
-					  wpa_s->pmkid_snonce,
-					  wpa_s->key_mgmt, e->pmk_len,
-					  e->pmkid);
+			/* Update the entry through the PMKSA cache so that the
+			 * driver and the external PMKSA store (e.g., Android
+			 * framework) get the new PMKID as well. */
+			if (rsn_pmkid_privacy(wpa_s->pmkid_anonce,
+					      wpa_s->pmkid_snonce,
+					      wpa_s->key_mgmt, e->pmk_len,
+					      pmkid) == 0)
+				pmksa_cache_update_pmkid(t, e, pmkid);
 		} else {
 			wpa_printf(MSG_DEBUG,
 				   "PMKID privacy: PMKSA cache entry not found for "
@@ -6594,12 +6870,32 @@ static void wpa_supplicant_event_assoc_auth(struct wpa_supplicant *wpa_s,
 
 	wpa_s->last_eapol_matches_bssid = 1;
 
-	wpa_sm_set_rx_replay_ctr(wpa_s->wpa, data->assoc_info.key_replay_ctr);
-	wpa_sm_set_ptk_kck_kek(wpa_s->wpa, RSN_HASH_NOT_SPECIFIED,
-			       data->assoc_info.ptk_kck,
-			       data->assoc_info.ptk_kck_len,
-			       data->assoc_info.ptk_kek,
-			       data->assoc_info.ptk_kek_len);
+	/*
+	 * For an SMD BSS transition, clear replay counter for per-AP MLD PTK
+	 * mode since new PTK generated. For per-SMD PTK mode, PTK didn't change
+	 * so key replay counter must not be updated here; the previously
+	 * installed replay counter remains valid.
+	 */
+	if (!data->assoc_info.smd.transition ||
+	    data->assoc_info.smd.per_ap_mld_ptk)
+		wpa_sm_set_rx_replay_ctr(wpa_s->wpa,
+					 data->assoc_info.key_replay_ctr);
+
+	/*
+	 * For an SMD BSS transition in Per-SMD PTK mode (PTK mode = 0), the
+	 * existing PTK is reused, so KCK/KEK are not provided by the driver
+	 * for this transition and must not be parsed/updated here. In
+	 * Per-AP MLD PTK mode (PTK mode = 1), the new KCK/KEK derived for the
+	 * target AP MLD are provided in data->assoc_info.ptk_kck/ptk_kek and
+	 * are updated as usual below.
+	 */
+	if (!data->assoc_info.smd.transition ||
+	    data->assoc_info.smd.per_ap_mld_ptk)
+		wpa_sm_set_ptk_kck_kek(wpa_s->wpa, RSN_HASH_NOT_SPECIFIED,
+				       data->assoc_info.ptk_kck,
+				       data->assoc_info.ptk_kck_len,
+				       data->assoc_info.ptk_kek,
+				       data->assoc_info.ptk_kek_len);
 #ifdef CONFIG_FILS
 	if (wpa_s->auth_alg == WPA_AUTH_ALG_FILS) {
 		struct wpa_bss *bss = wpa_bss_get_bssid(wpa_s, wpa_s->bssid);

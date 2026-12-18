@@ -152,6 +152,18 @@ struct wpa_sm {
 	u8 *ap_security_profile;
 	size_t ap_security_profile_len;
 
+	/*
+	 * smd_implemented: dot11SMDImplemented. When true, the SMD bit
+	 *   (WLAN_RSNX_CAPAB_SMD) is advertised in this STA's RSNXE.
+	 *
+	 * ap_smd_info_ie / ap_smd_info_ie_len: copy of the SMD Information
+	 *   element from the AP's Beacon/ProbeResp, stored for EAPOL-Key
+	 *   msg 3/4 or encrypted (Re)Association Response comparison.
+	 */
+	bool smd_implemented;
+	u8 *ap_smd_info_ie;
+	size_t ap_smd_info_ie_len;
+
 #ifdef CONFIG_TDLS
 	struct wpa_tdls_peer *tdls;
 	int tdls_prohibited;
@@ -270,6 +282,13 @@ struct wpa_sm {
 #endif /* CONFIG_DPP2 */
 	struct wpa_sm_mlo mlo;
 
+	/* SMD identifier for PTK derivation in SMD-level 4-way handshake */
+	u8 smd_addr[ETH_ALEN];
+	bool smd_ptk;        /* Add SMD identifier to PTK derivation context */
+	bool smd_per_ap_ptk; /* Per-AP MLD PTK mode: also derive SMD_KDK */
+	u8 smd_kdk[PMK_LEN_MAX]; /* Derived SMD_KDK (Per-AP MLD PTK mode) */
+	size_t smd_kdk_len;  /* Length of derived SMD_KDK */
+
 	bool wmm_enabled;
 	bool driver_bss_selection;
 	bool ft_prepend_pmkid;
@@ -283,6 +302,7 @@ struct wpa_sm {
 	unsigned int last_kck_key_mgmt;
 	int last_kck_eapol_key_ver;
 	u8 last_kck_aa[ETH_ALEN];
+	enum rsn_hash_alg last_kck_hash_alg; /* hash_alg for Known STA ID MIC */
 	int last_eapol_key_ver;
 
 	const struct security_profile_entry *security_profile;

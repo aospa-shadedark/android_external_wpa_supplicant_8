@@ -1487,6 +1487,18 @@ struct wpa_driver_associate_params {
 	 * in case the target AP supports security profiles.
 	 */
 	bool security_profile_active;
+
+	/**
+	 * smd_sta_active - Whether SMD (Seamless Mobility Domain) is active
+	 *
+	 * True when SMD (IEEE 802.11bn) functionality is enabled (via the
+	 * smd_enabled configuration parameter) for this connection. Drivers
+	 * that handle SMD themselves (e.g., for driver-SME) should only
+	 * advertise or act on SMD support to the AP/firmware when this flag
+	 * is set, even if the driver/firmware itself is otherwise capable of
+	 * SMD.
+	 */
+	bool smd_sta_active;
 };
 
 enum hide_ssid {
@@ -2634,6 +2646,9 @@ struct wpa_driver_capa {
 /** Driver supports Security Profile element (IEEE P802.11bn/D2.0, 9.4.2.369
  * and 37.33) handling */
 #define WPA_DRIVER_FLAGS2_SECURITY_PROFILE      0x0000008000000000ULL
+/** Driver supports SMD (Seamless Mobility Domain, IEEE P802.11bn/D2.0)
+ * client functionality */
+#define WPA_DRIVER_FLAGS2_SMD_STA		0x0000010000000000ULL
 
 #define FULL_AP_CLIENT_STATE_SUPP(drv_flags) \
 	(drv_flags & WPA_DRIVER_FLAGS_FULL_AP_CLIENT_STATE)
@@ -3306,6 +3321,9 @@ enum wpa_drv_update_connect_params_mask {
  * @kck: Key Confirmation Key (KCK) to pass to driver for IEEE 802.1X
  *	Authentication offload
  * @kck_len: Length of the KCK
+ * @smd_id: SMD (Seamless Mobility Domain, IEEE P802.11bn/D2.0) ID of the AP,
+ *	or %NULL if the AP is not part of an SMD or the driver did not
+ *	indicate SMD-level authentication for this connection attempt.
  */
 struct external_auth {
 	enum {
@@ -3329,6 +3347,8 @@ struct external_auth {
 
 	const u8 *kck;
 	size_t kck_len;
+
+	const u8 *smd_id;
 };
 
 #define WPAS_MAX_PASN_PEERS 10
@@ -5693,6 +5713,20 @@ struct wpa_driver_ops {
 					 struct external_auth *params);
 
 	/**
+	 * set_smd_info - Send SMD (Seamless Mobility Domain) key derivation
+	 *	information to the driver/firmware
+	 * @priv: Private driver interface data
+	 * @smd_kdk: SMD Key Derivation Key (SMD_KDK), derived by the
+	 *	supplicant at the initial SMD-level association when Per-AP
+	 *	MLD PTK mode is used (802.11bn D2.0, 37.15.5.4). The
+	 *	driver/firmware uses this to derive a new PTK for a later
+	 *	same-SMD-group BSS transition (ST - SMD BSS Transition).
+	 * @smd_kdk_len: Length of smd_kdk in octets
+	 * Returns: 0 on success, -1 on failure
+	 */
+	int (*set_smd_info)(void *priv, const u8 *smd_kdk, size_t smd_kdk_len);
+
+	/**
 	 * set_4addr_mode - Set 4-address mode
 	 * @priv: Private driver interface data
 	 * @bridge_ifname: Bridge interface name
@@ -7056,6 +7090,79 @@ union wpa_event_data {
 		 * air.
 		 */
 		bool assoc_encrypted;
+
+		/**
+		 * smd - SMD (Seamless Mobility Domain) BSS transition
+		 * information (IEEE P802.11bn). Valid only when
+		 * smd.transition is set.
+		 */
+		struct smd_transition_info {
+			/**
+			 * transition - Indicates that this roam event is an
+			 * SMD BSS transition to a new AP MLD within the same
+			 * SMD, i.e., no (Re)Association Request/Response
+			 * frames are used and the ST preparation/execution
+			 * request/response frames are used instead (see
+			 * QCA_WLAN_VENDOR_ATTR_ROAM_AUTH_SMD_TRANSITION).
+			 */
+			bool transition;
+
+			/**
+			 * per_ap_mld_ptk - PTK mode used for this SMD BSS
+			 * transition. false = Per-SMD PTK mode (the existing
+			 * PTK is reused; ptk_kck/ptk_kek in assoc_info are not
+			 * valid). true = Per-AP MLD PTK mode (a new PTK was
+			 * derived for the target AP MLD; ptk_kck/ptk_kek in
+			 * assoc_info carry the new KCK/KEK).
+			 */
+			bool per_ap_mld_ptk;
+
+			/**
+			 * st_prep_req - Complete ST preparation request frame
+			 * (Action frame body) used to update MSCS/SCS
+			 * descriptor elements and connection capabilities.
+			 */
+			const u8 *st_prep_req;
+
+			/**
+			 * st_prep_req_len - Length of st_prep_req in bytes
+			 */
+			size_t st_prep_req_len;
+
+			/**
+			 * st_prep_resp - Complete ST preparation response
+			 * frame (Action frame body) used to update MSCS/SCS
+			 * descriptor elements and connection capabilities.
+			 */
+			const u8 *st_prep_resp;
+
+			/**
+			 * st_prep_resp_len - Length of st_prep_resp in bytes
+			 */
+			size_t st_prep_resp_len;
+
+			/**
+			 * st_exec_req - Complete ST execution request frame
+			 * (Action frame body).
+			 */
+			const u8 *st_exec_req;
+
+			/**
+			 * st_exec_req_len - Length of st_exec_req in bytes
+			 */
+			size_t st_exec_req_len;
+
+			/**
+			 * st_exec_resp - Complete ST execution response frame
+			 * (Action frame body).
+			 */
+			const u8 *st_exec_resp;
+
+			/**
+			 * st_exec_resp_len - Length of st_exec_resp in bytes
+			 */
+			size_t st_exec_resp_len;
+		} smd;
 	} assoc_info;
 
 	/**
