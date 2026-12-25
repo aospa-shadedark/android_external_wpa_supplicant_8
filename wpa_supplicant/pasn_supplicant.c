@@ -96,10 +96,16 @@ static void wpas_pasn_free_auth_work(struct wpa_pasn_auth_work *awork)
 static void wpas_pasn_auth_work_timeout(void *eloop_ctx, void *timeout_ctx)
 {
 	struct wpa_supplicant *wpa_s = eloop_ctx;
+	bool eppke = wpa_s->pasn.auth_alg == WLAN_AUTH_EPPKE;
 
 	wpa_printf(MSG_DEBUG, "PASN: Auth work timeout - stopping auth");
 
 	wpas_pasn_auth_stop(wpa_s);
+
+	/* Report the failure to the driver for EPPKE external authentication */
+	if (eppke)
+		sme_send_external_auth_status(wpa_s,
+					      WLAN_STATUS_UNSPECIFIED_FAILURE);
 
 	wpas_pasn_auth_work_done(wpa_s, PASN_STATUS_FAILURE);
 }
@@ -874,10 +880,11 @@ static int wpas_eppke_set_rsne(struct wpa_supplicant *wpa_s,
 
 
 #ifdef CONFIG_ENC_ASSOC
-static void wpas_pasn_sec_prof_eppke(struct wpa_supplicant *wpa_s,
-				     struct pasn_data *pasn,
-				     struct wpa_pasn_auth_work *awork,
-				     struct wpa_bss *bss)
+static int wpas_pasn_sec_prof_eppke(struct wpa_supplicant *wpa_s,
+				    struct pasn_data *pasn,
+				    struct wpa_pasn_auth_work *awork,
+				    struct wpa_bss *bss,
+				    struct wpa_ssid *ssid)
 {
 	const u8 *sp, *bitmap;
 	const struct security_profile_entry *profile = NULL;
@@ -886,7 +893,7 @@ static void wpas_pasn_sec_prof_eppke(struct wpa_supplicant *wpa_s,
 	int sp_len;
 
 	if (!wpas_security_profile_active(wpa_s))
-		return;
+		return 0;
 
 	/*
 	 * Security Profile + EPPKE (external auth path):
@@ -907,12 +914,19 @@ static void wpas_pasn_sec_prof_eppke(struct wpa_supplicant *wpa_s,
 	 */
 
 	sp = wpa_bss_get_ie_ext(bss, WLAN_EID_EXT_SECURITY_PROFILE);
+	if (!sp) {
+		sp_len = security_profile_build_empty(sp_buf, sizeof(sp_buf));
+		if (sp_len > 0 &&
+		    pasn_set_security_profile(pasn, sp_buf, sp_len) == 0)
+			wpa_printf(MSG_DEBUG,
+				   "EPPKE: Including empty Security Profile element in external auth EPPKE Auth1 frame");
+	}
 	if (!sp || sp[1] < 3)
-		return;
+		return 0;
 
 	bitmap_len = sp[4] & 0x0F;
 	if (sp[1] < 3 + bitmap_len)
-		return;
+		return 0;
 
 	bitmap = sp + 5;
 
@@ -932,7 +946,7 @@ static void wpas_pasn_sec_prof_eppke(struct wpa_supplicant *wpa_s,
 	profile = security_profile_select(awork->akmp, awork->cipher,
 					  false, true, bitmap, bitmap_len);
 	if (!profile)
-		return;
+		return 0;
 
 	/*
 	 * External auth path: build the Security Profile element from the
@@ -948,12 +962,35 @@ static void wpas_pasn_sec_prof_eppke(struct wpa_supplicant *wpa_s,
 					2 + awork->rsnxe_data[1] : 0,
 					profile->number,
 					sp_buf, sizeof(sp_buf));
-	if (sp_len > 0 && pasn_set_security_profile(pasn, sp_buf, sp_len) == 0)
-		wpa_printf(MSG_DEBUG,
-			   "EPPKE: Including Security Profile element in external auth EPPKE Auth1 frame (profile=%d)",
-			   profile->number);
+	if (sp_len <= 0 ||
+	    pasn_set_security_profile(pasn, sp_buf, sp_len) < 0) {
+		wpa_printf(MSG_INFO,
+			   "EPPKE: Failed to build Security Profile element");
+		return -1;
+	}
+
+	wpa_printf(MSG_DEBUG,
+		   "EPPKE: Including Security Profile element in external auth EPPKE Auth1 frame (profile=%d)",
+		   profile->number);
+	return 0;
 }
 #endif /* CONFIG_ENC_ASSOC */
+
+
+/*
+ * The Security Profile element's copy of the Extended RSN Capabilities is
+ * considered only for EPPKE. Other PASN uses the AP's RSNXE.
+ */
+static bool wpas_pasn_ap_rsnx_capab(struct wpa_supplicant *wpa_s,
+				    struct wpa_bss *bss, unsigned int auth_alg,
+				    unsigned int capab)
+{
+	if (auth_alg == WLAN_AUTH_EPPKE)
+		return wpas_eppke_ap_rsnx_capab(wpa_s, bss, capab);
+
+	return ieee802_11_rsnx_capab(wpa_bss_get_rsnxe(wpa_s, bss, NULL, false),
+				     capab);
+}
 
 
 static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
@@ -969,7 +1006,7 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 	u16 fils_info;
 #endif /* CONFIG_FILS */
 	u64 capab = 0;
-	bool derive_kdk;
+	bool derive_kdk, ap_secure_ltf;
 	int ret;
 
 	wpa_printf(MSG_DEBUG, "PASN: auth_start_cb: deinit=%d", deinit);
@@ -1005,12 +1042,16 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 		goto fail;
 	}
 
-	/* Use the RSNXOE, if it was included, for actual AP capability check */
-	rsnxe = wpa_bss_get_rsnxe(wpa_s, bss, NULL, false);
-
+	/*
+	 * Use the RSNXOE, if it was included, for actual AP capability check.
+	 * With EPPKE, the AP might omit or mask the RSNXE, so the Security
+	 * Profile element's copy of the Extended RSN Capabilities is also
+	 * considered.
+	 */
+	ap_secure_ltf = wpas_pasn_ap_rsnx_capab(wpa_s, bss, awork->auth_alg,
+						WLAN_RSNX_CAPAB_SECURE_LTF);
 	derive_kdk = (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SEC_LTF_STA) &&
-		ieee802_11_rsnx_capab(rsnxe,
-				      WLAN_RSNX_CAPAB_SECURE_LTF);
+		ap_secure_ltf;
 #ifdef CONFIG_TESTING_OPTIONS
 	if (!derive_kdk)
 		derive_kdk = wpa_s->conf->force_kdk_derivation;
@@ -1023,7 +1064,7 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 	wpa_printf(MSG_DEBUG, "PASN: kdk_len=%zu", pasn->kdk_len);
 
 	if ((wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SEC_LTF_STA) &&
-	    ieee802_11_rsnx_capab(rsnxe, WLAN_RSNX_CAPAB_SECURE_LTF))
+	    ap_secure_ltf)
 		pasn->secure_ltf = true;
 	else
 		pasn->secure_ltf = false;
@@ -1060,7 +1101,8 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 		}
 	}
 	if ((wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SPP_AMSDU) &&
-	    ieee802_11_rsnx_capab(rsnxe, WLAN_RSNX_CAPAB_SPP_A_MSDU))
+	    wpas_pasn_ap_rsnx_capab(wpa_s, bss, awork->auth_alg,
+				    WLAN_RSNX_CAPAB_SPP_A_MSDU))
 		capab |= BIT(WLAN_RSNX_CAPAB_SPP_A_MSDU);
 	ssid = wpa_config_get_network(wpa_s->conf, awork->network_id);
 #ifdef CONFIG_ENC_ASSOC
@@ -1121,14 +1163,16 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 			if ((wpa_s->drv_flags2 &
 			     WPA_DRIVER_FLAGS2_PMKSA_PRIVACY) &&
 			    ssid->pmksa_privacy &&
-			    ieee802_11_rsnx_capab(
-				    rsnxe,
+			    wpas_eppke_ap_rsnx_capab(
+				    wpa_s, bss,
 				    WLAN_RSNX_CAPAB_PMKSA_CACHING_PRIVACY))
 				capab |= BIT(
 					WLAN_RSNX_CAPAB_PMKSA_CACHING_PRIVACY);
 #endif /* CONFIG_PMKSA_PRIVACY */
 
-			wpas_pasn_sec_prof_eppke(wpa_s, pasn, awork, bss);
+			if (wpas_pasn_sec_prof_eppke(wpa_s, pasn, awork, bss,
+						     ssid) < 0)
+				goto fail;
 
 			if (wpas_smd_sta_supported(wpa_s))
 				capab |= BIT_ULL(WLAN_RSNX_CAPAB_SMD);
@@ -1321,6 +1365,10 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 	wpa_s->pasn_auth_work = work;
 	return;
 fail:
+	/* Report the failure to the driver for EPPKE external authentication */
+	if (awork->auth_alg == WLAN_AUTH_EPPKE)
+		sme_send_external_auth_status(wpa_s,
+					      WLAN_STATUS_UNSPECIFIED_FAILURE);
 	wpas_pasn_free_auth_work(awork);
 	work->ctx = NULL;
 	radio_work_done(work);
@@ -1377,8 +1425,8 @@ int wpas_pasn_auth_start(struct wpa_supplicant *wpa_s,
 	}
 
 	if (ltf_keyseed_required &&
-	    !ieee802_11_rsnx_capab(wpa_bss_get_rsnxe(wpa_s, bss, NULL, false),
-				   WLAN_RSNX_CAPAB_SECURE_LTF)) {
+	    !wpas_pasn_ap_rsnx_capab(wpa_s, bss, auth_alg,
+				     WLAN_RSNX_CAPAB_SECURE_LTF)) {
 		wpa_printf(MSG_DEBUG,
 			   "PASN: LTF keyseed required but peer does not support Secure LTF");
 		return -1;
@@ -1534,7 +1582,7 @@ static int wpas_pasn_retry_with_next_group(struct wpa_supplicant *wpa_s,
 
 #ifdef CONFIG_ENC_ASSOC
 	if (pasn->auth_alg == WLAN_AUTH_EPPKE)
-		ssid = wpa_s->current_ssid;
+		ssid = wpa_config_get_network(wpa_s->conf, pasn->network_id);
 #endif /* CONFIG_ENC_ASSOC */
 
 	next_group = (u16) wpas_pasn_get_group(wpa_s, ssid, pasn);

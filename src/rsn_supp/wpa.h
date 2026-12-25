@@ -302,6 +302,7 @@ int wpa_sm_get_cached_tk(struct wpa_sm *sm, u8 *tk, size_t *tk_len);
 int wpa_fils_is_completed(struct wpa_sm *sm);
 bool wpa_eppke_is_completed(struct wpa_sm *sm);
 bool wpa_eap_over_auth_frame_is_completed(struct wpa_sm *sm);
+void wpa_sm_clear_enc_assoc_completed(struct wpa_sm *sm);
 void wpa_sm_pmksa_cache_reconfig(struct wpa_sm *sm);
 int wpa_sm_set_mlo_params(struct wpa_sm *sm, const struct wpa_sm_mlo *mlo);
 void wpa_sm_set_driver_bss_selection(struct wpa_sm *sm,
@@ -570,6 +571,10 @@ static inline bool wpa_eap_over_auth_frame_is_completed(struct wpa_sm *sm)
 	return false;
 }
 
+static inline void wpa_sm_clear_enc_assoc_completed(struct wpa_sm *sm)
+{
+}
+
 static inline void wpa_sm_pmksa_cache_reconfig(struct wpa_sm *sm)
 {
 }
@@ -732,8 +737,8 @@ struct wpabuf * fils_build_assoc_req(struct wpa_sm *sm, const u8 **kek,
 				     const struct wpabuf **hlp,
 				     unsigned int num_hlp);
 int fils_process_assoc_resp(struct wpa_sm *sm, const u8 *resp, size_t len);
-int process_encrypted_assoc_resp(struct wpa_sm *sm, int link_id,
-				 const u8 *ies, size_t ies_len);
+int process_encrypted_assoc_resp(struct wpa_sm *sm, int valid_links,
+				 u16 auth_alg, const u8 *ies, size_t ies_len);
 
 struct wpabuf * owe_build_assoc_req(struct wpa_sm *sm, u16 group);
 int owe_process_assoc_resp(struct wpa_sm *sm, const u8 *bssid,

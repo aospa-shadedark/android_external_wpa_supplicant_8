@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Changes from Qualcomm Technologies, Inc. are provided under the following license:
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+
 package {
     // See: http://go/android-license-faq
     // A large-scale-change added 'default_applicable_licenses' to import
@@ -40,6 +44,7 @@ cc_library_static {
         "sta_network.cpp",
         "supplicant.cpp",
         "supplicant_wifi_rtt_controller.cpp",
+        "oui_keyed_data.cpp",
     ],
     defaults: [
         "libwpa_aidl_cflags_defaults",

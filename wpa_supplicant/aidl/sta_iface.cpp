@@ -4,6 +4,10 @@
  *
  * This software may be distributed under the terms of the BSD license.
  * See README for more details.
+ *
+ * Changes from Qualcomm Technologies, Inc. are provided under the following license:
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
  */
 
 #include "aidl_manager.h"
@@ -11,6 +15,7 @@
 #include "iface_config_utils.h"
 #include "misc_utils.h"
 #include "sta_iface.h"
+#include "oui_keyed_data.h"
 
 extern "C"
 {
@@ -2109,6 +2114,19 @@ StaIface::getConnectionCapabilitiesInternal()
 		capa.maxNumberRxSpatialStreams = wpa_s->connection_max_nss_rx;
 		capa.maxNumberTxSpatialStreams = wpa_s->connection_max_nss_tx;
 		capa.apTidToLinkMapNegotiationSupported = wpa_s->ap_t2lm_negotiation_support;
+		struct connection_capability connCap = {
+			.uhr_negotiated = wpa_s->connection_uhr,
+		};
+		auto connectionCapabilityVendorData =
+			encapVendorOuiKeyedDataList(
+				QCA_VENDOR_AOSP_EXT_CONFIG_STA_CONNECTION_CAPABILITIES,
+				&connCap);
+		if (connectionCapabilityVendorData.has_value()) {
+			if (!capa.vendorData.has_value()) {
+				capa.vendorData.emplace();
+			}
+			capa.vendorData->push_back(std::move(connectionCapabilityVendorData));
+		}
 	} else {
 		capa.technology = WifiTechnology::UNKNOWN;
 		capa.channelBandwidth = static_cast<int32_t>(WifiChannelWidthInMhz::WIDTH_20);

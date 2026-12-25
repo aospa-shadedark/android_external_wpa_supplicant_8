@@ -1590,7 +1590,10 @@ static bool sec_prof_stronger(const struct security_profile_entry *a,
 			      const struct security_profile_entry *b)
 {
 	static const int pref[] = {
-		7, 15, 6, 14, 5, 13, 4, 12, 3, 11, 2, 10, 1, 9, 0, 8
+#ifdef CONFIG_PQC
+		23, 19, 20, 16, 22, 18, 21, 17,
+#endif /* CONFIG_PQC */
+		7, 6, 5, 4, 3, 2, 1, 9, 0, 8
 	};
 	int a_pos = -1, b_pos = -1;
 	unsigned int i;
@@ -2135,7 +2138,6 @@ int wpa_supplicant_set_suites(struct wpa_supplicant *wpa_s,
 		rsne_parsed = true;
 
 	if (bss_sp && ssid->security_profiles && rsne_parsed &&
-	    ssid->security_profiles &&
 	    (sel_sp = security_profile_select_best(bss_sp,
 						   ssid->security_profiles))) {
 		wpa_dbg(wpa_s, MSG_DEBUG,
@@ -2763,7 +2765,9 @@ int wpa_supplicant_set_suites(struct wpa_supplicant *wpa_s,
 			 ssid->sae_password_id && ssid->sae_password_id_change);
 #ifdef CONFIG_PMKSA_PRIVACY
 	wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_PMKSA_CACHING_PRIVACY,
-			 ssid->pmksa_privacy || ssid->security_profiles);
+			 ssid->pmksa_privacy ||
+			 (wpas_security_profile_active(wpa_s) &&
+			  sec_prof_list_has_epp(ssid->security_profiles)));
 #endif /* CONFIG_PMKSA_PRIVACY */
 
 	wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_SECURITY_PROFILE_ACTIVE, false);
@@ -2904,8 +2908,8 @@ int wpa_supplicant_set_suites(struct wpa_supplicant *wpa_s,
 		}
 		wpa_sm_set_security_profile(wpa_s->wpa,
 					    wpa_s->sel_security_profile);
-	no_valid_sp:
 	}
+no_valid_sp:
 
 	if (!skip_default_rsne) {
 		if (wpa_sm_set_assoc_wpa_ie_default(wpa_s->wpa, wpa_ie,
@@ -5221,6 +5225,7 @@ mscs_end:
 			 RSN_OVERRIDE_NOT_USED);
 	if (wpas_rsn_overriding(wpa_s, ssid) &&
 	    wpas_ap_supports_rsn_overriding(wpa_s, bss) &&
+	    !wpa_s->sel_security_profile &&
 	    wpa_ie_len + 2 + 4 + 1 <= max_wpa_ie_len) {
 		u8 *pos = wpa_ie + wpa_ie_len, *start = pos;
 		const u8 *ie;
@@ -10402,8 +10407,8 @@ bool sec_prof_list_has_epp(const int *numbers)
 		const struct security_profile_entry *e;
 
 		e = sec_prof_get(numbers[i]);
-		if (e)
-			return e->pmksa_caching_privacy;
+		if (e && e->pmksa_caching_privacy)
+			return true;
 	}
 
 	return false;

@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Changes from Qualcomm Technologies, Inc. are provided under the following license:
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+
 // The wpa_supplicant related modules are split into 2 sections:
 // 1. For cuttlefish series products, start from `wpa_supplicant_headers` to `libpasn`.
 // 2. For non-cuttlefish series products, ex: physical devices created by oems,
@@ -1821,6 +1825,7 @@ cc_library_static {
         "aidl/sta_network.cpp",
         "aidl/supplicant.cpp",
         "aidl/supplicant_wifi_rtt_controller.cpp",
+        "aidl/oui_keyed_data.cpp",
     ],
     shared_libs: [
         "android.hardware.wifi.supplicant-V5-ndk",
@@ -1862,6 +1867,7 @@ cc_library_static {
         "aidl/sta_network.cpp",
         "aidl/supplicant.cpp",
         "aidl/supplicant_wifi_rtt_controller.cpp",
+        "aidl/oui_keyed_data.cpp",
     ],
     shared_libs: [
         "android.hardware.wifi.supplicant-V5-ndk",

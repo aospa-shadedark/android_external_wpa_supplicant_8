@@ -615,8 +615,10 @@ fail:
 }
 
 
-static size_t sme_802_1x_auth_start_sec_prof(struct wpa_supplicant *wpa_s,
-					     bool external)
+static int sme_802_1x_auth_start_sec_prof(struct wpa_supplicant *wpa_s,
+					  struct wpa_ssid *ssid,
+					  bool external, u8 *buf,
+					  size_t buf_len)
 {
 	int key_mgmt = sme_get_key_mgmt(wpa_s, external);
 	const u8 *sp_ap;
@@ -662,11 +664,27 @@ static size_t sme_802_1x_auth_start_sec_prof(struct wpa_supplicant *wpa_s,
 		wpa_bss_get_ie_ext(sp_bss, WLAN_EID_EXT_SECURITY_PROFILE) :
 		NULL;
 
-	if (sp_ap &&
+	if (!sp_ap) {
+		ret = security_profile_build_empty(buf, buf_len);
+		if (ret <= 0)
+			return 0;
+		wpa_printf(MSG_DEBUG,
+			   "IEEE 802.1X: Including empty Security Profile element in auth start frame");
+		return ret;
+	}
+
+	if (!external &&
 	    wpa_s->sel_security_profile &&
 	    wpa_s->security_profile_len > 0) {
 		/* SME-in-wpa_supplicant: use pre-built Security Profile
 		 * element */
+		if (wpa_s->security_profile_len > buf_len)
+			return -1;
+		os_memcpy(buf, wpa_s->security_profile,
+			  wpa_s->security_profile_len);
+		wpa_printf(MSG_DEBUG,
+			   "IEEE 802.1X: Using pre-built Security Profile element (profile=%d)",
+			   wpa_s->sel_security_profile->number);
 		return wpa_s->security_profile_len;
 	}
 
@@ -684,13 +702,9 @@ static size_t sme_802_1x_auth_start_sec_prof(struct wpa_supplicant *wpa_s,
 
 	bitmap = sp_ap + 5;
 
-	if (wpa_s->sel_security_profile)
-		profile = wpa_s->sel_security_profile;
-	else
-		profile = security_profile_select(
-			key_mgmt,
-			wpa_s->sme.ext_pairwise_cipher, true,
-			false, bitmap, bitmap_len);
+	profile = security_profile_select(key_mgmt,
+					  wpa_s->sme.ext_pairwise_cipher, true,
+					  false, bitmap, bitmap_len);
 	if (!profile)
 		return 0;
 
@@ -707,18 +721,21 @@ static size_t sme_802_1x_auth_start_sec_prof(struct wpa_supplicant *wpa_s,
 	ret = security_profile_build(
 		wpa_s->sme.ext_rsn_capab,
 		wpa_s->sme.ext_rsnxe_len > 0 ? wpa_s->sme.ext_rsnxe : NULL,
-		wpa_s->sme.ext_rsnxe_len, profile->number,
-		wpa_s->security_profile, sizeof(wpa_s->security_profile));
-	if (ret <= 0)
-		return 0;
+		wpa_s->sme.ext_rsnxe_len, profile->number, buf, buf_len);
+	if (ret <= 0 || (size_t) ret > sizeof(wpa_s->security_profile)) {
+		wpa_printf(MSG_INFO,
+			   "IEEE 802.1X: External auth: Failed to build Security Profile element");
+		return -1;
+	}
 
+	os_memcpy(wpa_s->security_profile, buf, ret);
 	wpa_s->security_profile_len = ret;
 	wpa_s->sel_security_profile = profile;
 	wpa_sm_set_security_profile(wpa_s->wpa, profile);
 	wpa_printf(MSG_DEBUG,
 		   "IEEE 802.1X: External auth: Security Profile element built (profile=%d)",
 		   profile->number);
-	return wpa_s->security_profile_len;
+	return ret;
 }
 
 
@@ -731,6 +748,8 @@ static struct wpabuf * sme_build_802_1x_auth_start(struct wpa_supplicant *wpa_s,
 	u32 suite = 0;
 	struct wpabuf *buf_for_ptk = NULL;
 	int key_mgmt = sme_get_key_mgmt(wpa_s, external);
+	u8 sp_elem[2 + 255];
+	int ret;
 
 	if (wpa_key_mgmt_wpa_ieee8021x(key_mgmt & ~WPA_KEY_MGMT_IEEE8021X))
 		suite = wpa_akm_to_suite(key_mgmt);
@@ -745,7 +764,13 @@ static struct wpabuf * sme_build_802_1x_auth_start(struct wpa_supplicant *wpa_s,
 	if (!eapol_pdu)
 		return NULL;
 
-	sp_len = sme_802_1x_auth_start_sec_prof(wpa_s, external);
+	ret = sme_802_1x_auth_start_sec_prof(wpa_s, ssid, external, sp_elem,
+					     sizeof(sp_elem));
+	if (ret < 0) {
+		wpabuf_free(eapol_pdu);
+		return NULL;
+	}
+	sp_len = ret;
 #ifdef CONFIG_TESTING_OPTIONS
 	if (wpa_s->sec_prof_override_auth)
 		sp_len = wpabuf_len(wpa_s->sec_prof_override_auth);
@@ -795,11 +820,10 @@ static struct wpabuf * sme_build_802_1x_auth_start(struct wpa_supplicant *wpa_s,
 		wpabuf_put_buf(buf, wpa_s->sec_prof_override_auth);
 	} else
 #endif /* CONFIG_TESTING_OPTIONS */
-	if (sp_len > 0 && wpa_s->sel_security_profile) {
-		wpabuf_put_data(buf, wpa_s->security_profile, sp_len);
+	if (sp_len > 0) {
+		wpabuf_put_data(buf, sp_elem, sp_len);
 		wpa_printf(MSG_DEBUG,
-			   "IEEE 802.1X: Including Security Profile element in auth start frame (profile=%d)",
-			   wpa_s->sel_security_profile->number);
+			   "IEEE 802.1X: Including Security Profile element in auth start frame");
 	}
 
 	wpabuf_free(eapol_pdu);
@@ -1237,7 +1261,7 @@ static int wpas_eppke_initialize(struct wpa_supplicant *wpa_s,
 	u8 ap_rsne_len, ap_rsnxe_len;
 	u64 capab = 0;
 	int group;
-	bool derive_kdk;
+	bool derive_kdk, ap_secure_ltf;
 	u8 rsne[80];
 	size_t rsne_len = sizeof(rsne);
 	int len;
@@ -1294,8 +1318,6 @@ static int wpas_eppke_initialize(struct wpa_supplicant *wpa_s,
 					ap_rsnxe, ap_rsnxe_len);
 	}
 
-	/* Use the RSNXOE, if it was included, for actual AP capability check */
-	ap_rsnxe = wpa_bss_get_rsnxe(wpa_s, bss, NULL, false);
 	/*
 	 * Security Profile element preference (IEEE P802.11bn/D2.0, 37.33):
 	 * check both the AP RSNXE and the (unmasked) Extended RSN Capabilities
@@ -1380,8 +1402,8 @@ static int wpas_eppke_initialize(struct wpa_supplicant *wpa_s,
 		    WPA_KEY_MGMT_EPPKE)) {
 		/* EPPKE without base AKM: verify AP supports unauthenticated
 		 * EPPKE per IEEE P802.11bi/D4.0, 12.16.9.1 */
-		if (!ieee802_11_rsnx_capab(ap_rsnxe,
-					   WLAN_RSNX_CAPAB_UNAUTH_EPPKE)) {
+		if (!wpas_eppke_ap_rsnx_capab(wpa_s, bss,
+					      WLAN_RSNX_CAPAB_UNAUTH_EPPKE)) {
 			wpa_printf(MSG_DEBUG,
 				   "EPPKE: AP does not support unauthenticated EPPKE");
 			goto fail;
@@ -1392,8 +1414,15 @@ static int wpas_eppke_initialize(struct wpa_supplicant *wpa_s,
 		goto fail;
 	}
 
+	/*
+	 * The AP might omit or mask the RSNXE (e.g., in WPA3-Personal
+	 * Compatibility Mode), so also check the Security Profile element's
+	 * copy of the Extended RSN Capabilities for Secure LTF support.
+	 */
+	ap_secure_ltf = wpas_eppke_ap_rsnx_capab(wpa_s, bss,
+						 WLAN_RSNX_CAPAB_SECURE_LTF);
 	derive_kdk = (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SEC_LTF_STA) &&
-		ieee802_11_rsnx_capab(ap_rsnxe, WLAN_RSNX_CAPAB_SECURE_LTF);
+		ap_secure_ltf;
 #ifdef CONFIG_TESTING_OPTIONS
 	if (!derive_kdk)
 		derive_kdk = wpa_s->conf->force_kdk_derivation;
@@ -1406,7 +1435,7 @@ static int wpas_eppke_initialize(struct wpa_supplicant *wpa_s,
 	wpa_printf(MSG_DEBUG, "PASN: kdk_len=%zu", pasn->kdk_len);
 
 	if ((wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SEC_LTF_STA) &&
-	    ieee802_11_rsnx_capab(ap_rsnxe, WLAN_RSNX_CAPAB_SECURE_LTF))
+	    ap_secure_ltf)
 		pasn->secure_ltf = true;
 	else
 		pasn->secure_ltf = false;
@@ -1441,7 +1470,7 @@ static int wpas_eppke_initialize(struct wpa_supplicant *wpa_s,
 		}
 	}
 	if ((wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SPP_AMSDU) &&
-	    ieee802_11_rsnx_capab(ap_rsnxe, WLAN_RSNX_CAPAB_SPP_A_MSDU))
+	    wpas_eppke_ap_rsnx_capab(wpa_s, bss, WLAN_RSNX_CAPAB_SPP_A_MSDU))
 		capab |= BIT(WLAN_RSNX_CAPAB_SPP_A_MSDU);
 
 	pasn_set_rsnxe_caps(pasn, capab);
@@ -3683,8 +3712,8 @@ static void sme_handle_eppke_unknown_password_id(struct wpa_supplicant *wpa_s,
 		MAC2STR(bssid));
 
 	if (external) {
-		sme_send_external_auth_status(wpa_s,
-					      WLAN_STATUS_UNSPECIFIED_FAILURE);
+		sme_send_external_auth_status(
+			wpa_s, WLAN_STATUS_UNKNOWN_PASSWORD_IDENTIFIER);
 	} else {
 		wpas_connection_failed(wpa_s, bssid, NULL);
 		wpa_supplicant_set_state(wpa_s, WPA_DISCONNECTED);
@@ -3791,12 +3820,22 @@ void sme_external_auth_mgmt_rx(struct wpa_supplicant *wpa_s,
 
 		res = wpas_pasn_auth_rx(wpa_s, header, len);
 		if (res < 0) {
-			/* Notify failure to the driver */
-			sme_send_external_auth_status(
-				wpa_s,
-				res == -2 ?
-				status_code :
-				WLAN_STATUS_UNSPECIFIED_FAILURE);
+			/*
+			 * Notify failure to the driver using the status code
+			 * from the AP if it rejected the authentication. The
+			 * AP indicating an unsupported group or a temporary
+			 * rejection with an anti-clogging token triggers a
+			 * reattempt (with another group or with the comeback
+			 * token), so a failure with these status codes is a
+			 * local failure or a failure of the reattempt.
+			 */
+			if (status_code == WLAN_STATUS_SUCCESS ||
+			    status_code ==
+			    WLAN_STATUS_FINITE_CYCLIC_GROUP_NOT_SUPPORTED ||
+			    status_code ==
+			    WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY)
+				status_code = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			sme_send_external_auth_status(wpa_s, status_code);
 			return;
 		}
 #endif /* CONFIG_ENC_ASSOC */
@@ -4042,7 +4081,7 @@ static int sme_validate_8021x_auth_elems(struct wpa_supplicant *wpa_s,
 	}
 
 	wpa_s->auth_1x->dhss =
-		crypto_ecdh_set_peerkey(wpa_s->auth_1x->ecdh, 1,
+		crypto_ecdh_set_peerkey(wpa_s->auth_1x->ecdh, 0,
 					elems->owe_dh + 2,
 					elems->owe_dh_len - 2);
 	if (!wpa_s->auth_1x->dhss) {
@@ -4198,6 +4237,7 @@ static void sme_process_802_1x_auth_response(struct wpa_supplicant *wpa_s,
 	bool validation_failed = false;
 	const u8 *peer_addr = sme_get_peer_addr(wpa_s, external);
 	int key_mgmt = sme_get_key_mgmt(wpa_s, external);
+	u16 ext_status = WLAN_STATUS_UNSPECIFIED_FAILURE;
 
 	if (!wpa_s->auth_1x) {
 		wpa_msg(wpa_s, MSG_INFO,
@@ -4243,6 +4283,8 @@ static void sme_process_802_1x_auth_response(struct wpa_supplicant *wpa_s,
 		wpa_msg(wpa_s, MSG_INFO,
 			"IEEE 802.1X: Authentication failed (status=%u)",
 			auth->status_code);
+		/* Report the status code received from the AP */
+		ext_status = auth->status_code;
 		goto fail;
 	}
 
@@ -4294,8 +4336,10 @@ static void sme_process_802_1x_auth_response(struct wpa_supplicant *wpa_s,
 				"IEEE 802.1X: Invalid/missing AKM Suite Selector");
 			wpa_s->auth_1x->status = WLAN_STATUS_INVALID_AKMP;
 			if (external) {
+				/* Reject to the AP and report to the driver */
 				sme_external_auth_send_802_1x(
 					wpa_s, wpa_s->sme.ext_auth_wpa_ssid, 0);
+				validation_failed = true;
 				goto cleanup;
 			}
 			sme_send_authentication(wpa_s, wpa_s->current_bss,
@@ -4512,8 +4556,9 @@ static void sme_process_802_1x_auth_response(struct wpa_supplicant *wpa_s,
 		wpa_printf(MSG_DEBUG,
 			   "IEEE 802.1X: Authentication in progress, sending next frame");
 		if (external) {
-			sme_external_auth_send_802_1x(
-				wpa_s, wpa_s->sme.ext_auth_wpa_ssid, 0);
+			if (sme_external_auth_send_802_1x(
+				    wpa_s, wpa_s->sme.ext_auth_wpa_ssid, 0) < 0)
+				validation_failed = true;
 			goto cleanup;
 		}
 		sme_send_authentication(wpa_s, wpa_s->current_bss,
@@ -4531,8 +4576,7 @@ cleanup:
 	if (validation_failed) {
 		sme_802_1x_auth_data_free(wpa_s);
 		if (external)
-			sme_send_external_auth_status(
-				wpa_s, WLAN_STATUS_UNSPECIFIED_FAILURE);
+			sme_send_external_auth_status(wpa_s, ext_status);
 		else {
 			wpas_connection_failed(wpa_s, wpa_s->pending_bssid,
 					       NULL);
@@ -5210,6 +5254,7 @@ mscs_fail:
 			 RSN_OVERRIDE_NOT_USED);
 	if (wpas_rsn_overriding(wpa_s, ssid) &&
 	    wpas_ap_supports_rsn_overriding(wpa_s, wpa_s->current_bss) &&
+	    !wpa_s->sel_security_profile &&
 	    wpa_s->sme.assoc_req_ie_len + 2 + 4 <=
 	    sizeof(wpa_s->sme.assoc_req_ie)) {
 		u8 *pos = wpa_s->sme.assoc_req_ie + wpa_s->sme.assoc_req_ie_len;
@@ -5251,7 +5296,7 @@ mscs_fail:
 				     NULL, wpa_s->valid_links);
 	if ((ssid->pmksa_privacy ||
 	     (wpas_security_profile_active(wpa_s) &&
-	      ssid->security_profiles)) &&
+	      sec_prof_list_has_epp(ssid->security_profiles))) &&
 	    (wpa_s->drv_flags2 &
 	     WPA_DRIVER_FLAGS2_ASSOCIATION_FRAME_ENCRYPTION) &&
 	    ieee802_11_rsnx_capab(ap_rsnxe,

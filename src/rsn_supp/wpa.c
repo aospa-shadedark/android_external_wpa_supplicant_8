@@ -2356,44 +2356,6 @@ static int wpa_supplicant_validate_ie(struct wpa_sm *sm,
 		}
 	}
 
-	if (sm->security_profile_active) {
-		const u8 *msg3_sp = ie->security_profile;
-		size_t msg3_sp_len = ie->security_profile_len;
-		const char *sp_fail = NULL;
-
-		if (sm->ap_security_profile &&
-		    sm->ap_security_profile_len > 0) {
-			if (!msg3_sp || msg3_sp_len == 0) {
-				sp_fail = "present in Beacon/Probe Response frame but absent in EAPOL-Key msg 3/4";
-			} else if (msg3_sp_len !=
-				   sm->ap_security_profile_len ||
-				   os_memcmp(msg3_sp,
-					     sm->ap_security_profile,
-					     sm->ap_security_profile_len) !=
-				   0) {
-				sp_fail = "in EAPOL-Key msg 3/4 does not match Beacon/Probe Response frame";
-			} else {
-				wpa_dbg(sm->ctx->msg_ctx, MSG_DEBUG,
-					"Security Profile element in EAPOL-Key msg 3/4 matches Beacon/Probe Response frame");
-			}
-		} else if (msg3_sp && msg3_sp_len > 0) {
-			sp_fail = "present in EAPOL-Key msg 3/4 but absent in Beacon/Probe Response frame";
-		}
-
-		if (sp_fail) {
-			wpa_msg(sm->ctx->msg_ctx, MSG_INFO, "Security Profile element %s",
-				sp_fail);
-			wpa_hexdump(MSG_DEBUG,
-				    "Security Profile element in Beacon/Probe Response frame",
-				    sm->ap_security_profile,
-				    sm->ap_security_profile_len);
-			wpa_hexdump(MSG_DEBUG,
-				    "Security Profile element in EAPOL-Key msg 3/4",
-				    msg3_sp, msg3_sp_len);
-			return -1;
-		}
-	}
-
 #ifdef CONFIG_IEEE80211R
 	if (wpa_key_mgmt_ft(sm->key_mgmt) &&
 	    wpa_supplicant_validate_ie_ft(sm, src_addr, ie) < 0)
@@ -4823,10 +4785,7 @@ void wpa_sm_notify_disassoc(struct wpa_sm *sm)
 	sm->ft_reassoc_completed = 0;
 	sm->ft_protocol = 0;
 #endif /* CONFIG_IEEE80211R */
-#ifdef CONFIG_ENC_ASSOC
-	sm->eppke_completed = 0;
-	sm->eap_over_auth_frame_completed = 0;
-#endif /* CONFIG_ENC_ASSOC */
+	wpa_sm_clear_enc_assoc_completed(sm);
 
 	/* Keys are not needed in the WPA state machine anymore */
 	wpa_sm_drop_sa(sm);
@@ -8148,7 +8107,7 @@ fail:
 
 
 int process_encrypted_assoc_resp(struct wpa_sm *sm, int valid_links,
-				 const u8 *ies, size_t ies_len)
+				 u16 auth_alg, const u8 *ies, size_t ies_len)
 {
 	struct ieee802_11_elems elems;
 	struct wpa_eapol_ie_parse kde;
@@ -8156,13 +8115,16 @@ int process_encrypted_assoc_resp(struct wpa_sm *sm, int valid_links,
 	struct wpabuf *buf = NULL;
 	int ret = -1;
 
-	if (!sm || !sm->ptk_set) {
+	if (!sm)
+		return -1;
+
+	wpa_sm_clear_enc_assoc_completed(sm);
+
+	if (!sm->ptk_set) {
 		wpa_printf(MSG_DEBUG, "ENC_ASSOC: No KEK available");
 		return -1;
 	}
 
-	sm->eppke_completed = 0;
-	sm->eap_over_auth_frame_completed = 0;
 	wpa_hexdump_key(MSG_DEBUG, "ENC_ASSOC: (Re)Association Response frame",
 			ies, ies_len);
 
@@ -8332,8 +8294,8 @@ int process_encrypted_assoc_resp(struct wpa_sm *sm, int valid_links,
 	wpa_sm_set_rekey_offload(sm);
 
 	wpa_printf(MSG_DEBUG, "ENC_ASSOC: Association completed successfully");
-	sm->eppke_completed = 1;
-	sm->eap_over_auth_frame_completed = 1;
+	sm->eppke_completed = auth_alg == WLAN_AUTH_EPPKE;
+	sm->eap_over_auth_frame_completed = auth_alg == WLAN_AUTH_802_1X;
 
 	ret = 0;
 fail:
@@ -8360,6 +8322,27 @@ bool wpa_eap_over_auth_frame_is_completed(struct wpa_sm *sm)
 	return sm && sm->eap_over_auth_frame_completed;
 #else /* CONFIG_ENC_ASSOC */
 	return false;
+#endif /* CONFIG_ENC_ASSOC */
+}
+
+
+/**
+ * wpa_sm_clear_enc_assoc_completed - Clear encrypted association state
+ * @sm: Pointer to WPA state machine data from wpa_sm_init()
+ *
+ * This function is called on every (re)association indication before
+ * processing the (Re)Association Response frame so that the EPPKE and EAP
+ * over Authentication frame completion state from a previous association does
+ * not get used for the new association, e.g., when roaming without an
+ * explicit disassociation indication.
+ */
+void wpa_sm_clear_enc_assoc_completed(struct wpa_sm *sm)
+{
+#ifdef CONFIG_ENC_ASSOC
+	if (!sm)
+		return;
+	sm->eppke_completed = 0;
+	sm->eap_over_auth_frame_completed = 0;
 #endif /* CONFIG_ENC_ASSOC */
 }
 

@@ -3467,6 +3467,97 @@ static int wpas_fst_update_mbie(struct wpa_supplicant *wpa_s,
 #endif /* CONFIG_FST */
 
 
+/*
+ * For SME-in-driver, the driver selects the security profile and adds the
+ * Security Profile element to the (Re)Association Request frame. Update the
+ * selected security profile based on the element in the (Re)Association
+ * Request frame indicated by the driver.
+ */
+static int wpas_update_own_sec_prof(struct wpa_supplicant *wpa_s,
+				    struct wpa_ssid *ssid,
+				    const u8 *req_ies, size_t req_ies_len,
+				    const struct wpa_ie_data *ie)
+{
+	const struct security_profile_entry *sel_sp = NULL;
+	const u8 *sp = NULL, *bitmap;
+	u8 bitmap_len;
+	int i, num = -1;
+
+	/* Keep the local selection if the driver did not indicate the
+	 * (Re)Association Request frame elements */
+	if (!wpas_security_profile_active(wpa_s) || !req_ies)
+		return 0;
+
+	/* No security profile is used without RSNE */
+	if (ie && (ie->proto & WPA_PROTO_RSN))
+		sp = get_ie_ext(req_ies, req_ies_len,
+				WLAN_EID_EXT_SECURITY_PROFILE);
+	if (!sp)
+		goto out;
+
+	/* Reduced RSN Capabilities, Security Profile Indication, and
+	 * Security Profile Bitmap with the length indicated in B0-B3 of the
+	 * Security Profile Indication field */
+	if (sp[1] < 3)
+		goto invalid;
+	bitmap_len = sp[4] & 0x0f;
+	if (sp[1] < 3 + bitmap_len)
+		goto invalid;
+	bitmap = sp + 5;
+
+	/* Only the bit of the selected profile is set by the STA. An empty
+	 * bitmap indicates that no security profile is used. */
+	for (i = 0; i < bitmap_len * 8; i++) {
+		if (!(bitmap[i / 8] & BIT(i % 8)))
+			continue;
+		if (num >= 0)
+			goto invalid;
+		num = i;
+	}
+	if (num < 0)
+		goto out;
+
+	sel_sp = sec_prof_get(num);
+	if (!sel_sp) {
+		wpa_dbg(wpa_s, MSG_INFO,
+			"Security Profile: Unknown profile %d in driver-generated AssocReq",
+			num);
+		goto fail;
+	}
+
+	if (!(ie->key_mgmt & sel_sp->key_mgmt) ||
+	    ie->pairwise_cipher != sel_sp->pairwise_cipher) {
+		wpa_dbg(wpa_s, MSG_INFO,
+			"Security Profile: Profile %d does not match key_mgmt 0x%x pairwise cipher 0x%x in driver-generated AssocReq",
+			num, ie->key_mgmt, ie->pairwise_cipher);
+		goto fail;
+	}
+
+out:
+	if (sel_sp)
+		wpa_dbg(wpa_s, MSG_DEBUG,
+			"Security Profile: Driver selected profile %d",
+			sel_sp->number);
+	else if (wpa_s->sel_security_profile)
+		wpa_dbg(wpa_s, MSG_DEBUG,
+			"Security Profile: Driver did not select a security profile");
+
+	wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_SECURITY_PROFILE_ACTIVE,
+			 !!sel_sp);
+	wpa_sm_set_security_profile(wpa_s->wpa, sel_sp);
+	wpa_s->sel_security_profile = sel_sp;
+	return 0;
+
+invalid:
+	wpa_hexdump(MSG_INFO,
+		    "Security Profile: Invalid element in driver-generated AssocReq",
+		    sp, 2 + sp[1]);
+fail:
+	wpa_supplicant_deauthenticate(wpa_s, WLAN_REASON_INVALID_IE);
+	return -1;
+}
+
+
 static int wpa_supplicant_use_own_rsne_params(struct wpa_supplicant *wpa_s,
 					      union wpa_event_data *data)
 {
@@ -3506,7 +3597,10 @@ static int wpa_supplicant_use_own_rsne_params(struct wpa_supplicant *wpa_s,
 
 	if (!found || wpa_parse_wpa_ie(p, len, &ie) < 0) {
 		wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_OCV, 0);
-		return 0;
+		return wpas_update_own_sec_prof(wpa_s, ssid,
+						data->assoc_info.req_ies,
+						data->assoc_info.req_ies_len,
+						NULL);
 	}
 
 	wpa_hexdump(MSG_DEBUG,
@@ -3588,6 +3682,11 @@ static int wpa_supplicant_use_own_rsne_params(struct wpa_supplicant *wpa_s,
 			 wpa_s->pairwise_cipher);
 	wpa_dbg(wpa_s, MSG_DEBUG, "WPA: using PTK %s",
 		wpa_cipher_txt(wpa_s->pairwise_cipher));
+
+	/* Update security profile from (Re)Association Request frame info */
+	if (wpas_update_own_sec_prof(wpa_s, ssid, data->assoc_info.req_ies,
+				     data->assoc_info.req_ies_len, &ie) < 0)
+		return -1;
 
 	/* Update other parameters based on AP's WPA IE/RSNE, if available */
 	if (!bss) {
@@ -3781,6 +3880,49 @@ static void wpas_parse_connection_info(struct wpa_supplicant *wpa_s,
 	bool have_link_elems = false;
 
 	wpa_s->connection_set = 0;
+#ifdef CONFIG_PMKSA_PRIVACY
+	/*
+	 * PMKID privacy nonces are valid only for the (Re)Association
+	 * Request/Response frames reported with this association indication.
+	 */
+	wpa_s->pmkid_anonce_set = false;
+	wpa_s->pmkid_snonce_set = false;
+#endif /* CONFIG_PMKSA_PRIVACY */
+
+	/*
+	 * An SMD BSS transition is an IEEE P802.11bn (UHR) feature, so the
+	 * connection is always known to be established and UHR capable when
+	 * roaming via ST preparation/execution frames, regardless of
+	 * whether the more detailed per-link capability parsing below
+	 * succeeds.
+	 */
+	if (smd_st_frames) {
+		wpa_s->connection_set = 1;
+		wpa_s->connection_uhr = 1;
+	}
+
+	if (smd_st_frames) {
+		/*
+		 * For an SMD BSS transition, connection capabilities are
+		 * determined from the ST preparation request/response frames
+		 * (Action frame body) instead of the (Re)Association
+		 * Request/Response elements. Skip the fixed Action frame
+		 * fields before the elements:
+		 * ST preparation request: Category(1) + Protected UHR
+		 * Action(1) + Dialog Token(1) + Message Type(1) = 4 octets.
+		 * ST preparation response: Category(1) + Protected UHR
+		 * Action(1) + Dialog Token(1) + Message Type(1) +
+		 * Status Code(2) = 6 octets.
+		 */
+		if (!req_ies || req_ies_len < SMD_ST_REQ_FRAME_HDR_LEN ||
+		    !resp_ies || resp_ies_len < SMD_ST_RESP_FRAME_HDR_LEN)
+			return;
+
+		req_ies += SMD_ST_REQ_FRAME_HDR_LEN;
+		req_ies_len -= SMD_ST_REQ_FRAME_HDR_LEN;
+		resp_ies += SMD_ST_RESP_FRAME_HDR_LEN;
+		resp_ies_len -= SMD_ST_RESP_FRAME_HDR_LEN;
+	}
 
 	/*
 	 * An SMD BSS transition is an IEEE P802.11bn (UHR) feature, so the
@@ -4066,8 +4208,13 @@ static int wpas_rx_enc_assoc_resp(struct wpa_supplicant *wpa_s, const u8 *aa,
 
 	entry = ptksa_cache_get(wpa_s->ptksa, aa, wpa_s->pairwise_cipher);
 	if (!entry || (entry->auth_alg != WLAN_AUTH_EPPKE &&
-		       entry->auth_alg != WLAN_AUTH_802_1X))
-		return 0;
+		       entry->auth_alg != WLAN_AUTH_802_1X)) {
+		wpa_printf(MSG_INFO,
+			   "ENC_ASSOC: No EPPKE/IEEE 802.1X PTKSA for " MACSTR
+			   " to process encrypted (Re)Association Response frame",
+			   MAC2STR(aa));
+		return -1;
+	}
 
 	wpa_sm_set_ptk_kck_kek(wpa_s->wpa, entry->ptk.hash_alg,
 			       entry->ptk.kck, entry->ptk.kck_len,
@@ -4095,6 +4242,7 @@ static int wpas_rx_enc_assoc_resp(struct wpa_supplicant *wpa_s, const u8 *aa,
 					      WPA_DRIVER_FLAGS2_MLO) &&
 					     wpa_s->valid_links) ?
 					    wpa_s->valid_links : -1,
+					    entry->auth_alg,
 					    resp_ies, resp_ies_len);
 }
 #endif /* CONFIG_ENC_ASSOC */
@@ -5352,8 +5500,13 @@ static int wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 		}
 	}
 
+	/*
+	 * RSN parameters are not renegotiated with an SMD BSS transition, so
+	 * keep using the ones from the SMD-level association.
+	 */
 	if (!(wpa_s->drv_flags & WPA_DRIVER_FLAGS_SME) &&
-	    data && wpa_supplicant_use_own_rsne_params(wpa_s, data) < 0)
+	    data && !data->assoc_info.smd.transition &&
+	    wpa_supplicant_use_own_rsne_params(wpa_s, data) < 0)
 		return -1;
 
 	multi_ap_set_4addr_mode(wpa_s);
@@ -5364,6 +5517,15 @@ static int wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 			wpa_msg(wpa_s, MSG_WARNING,
 				"WPA/RSN IEs not updated");
 	}
+
+	/*
+	 * Clear EPPKE/EAP over Authentication frame completion state from any
+	 * previous association since roaming does not necessarily go through
+	 * a disassociation indication. The state is set again below if the
+	 * (Re)Association Response frame for this association is encrypted and
+	 * processed successfully.
+	 */
+	wpa_sm_clear_enc_assoc_completed(wpa_s->wpa);
 
 #ifdef CONFIG_ENC_ASSOC
 	if (data && wpa_s->assoc_resp_encrypted &&
@@ -5438,9 +5600,9 @@ static int wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 				   "PMKID privacy: PMKSA cache entry not found for "
 				   MACSTR, MAC2STR(addr));
 		}
-		wpa_s->pmkid_anonce_set = false;
-		wpa_s->pmkid_snonce_set = false;
 	}
+	wpa_s->pmkid_anonce_set = false;
+	wpa_s->pmkid_snonce_set = false;
 #endif /* CONFIG_PMKSA_PRIVACY */
 
 	if (wpa_sm_set_ml_info(wpa_s)) {
